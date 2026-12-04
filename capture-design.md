@@ -17,13 +17,18 @@ acquisition directly rather than running the differencer.
 
 | Source | Acquisition | Frame memory | Selection / cursor |
 | --- | --- | --- | --- |
-| X11 | XShmGetImage on the root window, copied and converted to RGBA | CPU | Entire root window; cursor not included |
+| X11 | XDamage-driven XShmGetImage on the root window, copied and converted to RGBA | CPU | Entire root window; cursor not included |
 | Portal | ScreenCast portal provides a restricted PipeWire remote and stream | Negotiated CPU or dma-buf | User selects one monitor; embedded cursor when advertised, otherwise hidden |
 
-X11 requires MIT-SHM and reports errors if it is missing or cannot attach; no XGetImage fallback is provided.
-XShm uses a reusable System V shared segment and refreshes it when root geometry changes. X11 acquisition is
-currently paced at 10 fps and converts pixels individually. The X11 server and client must be able to share the
-segment. The temporary Xlib error handler used to check attachment is process-global.
+X11 requires MIT-SHM and XDamage and reports errors when either is unavailable or shared memory cannot attach;
+there is no polling or XGetImage fallback. XShm uses a reusable System V shared segment and refreshes it when
+root geometry changes. The first frame is immediate; subsequent frames wait for root-window damage or geometry
+events, coalescing pending notifications and clearing damage before capture to rearm delivery. A timeout produces
+no frame. There is no fixed frame-rate cap; XDamage is not a vertical-sync signal and can report changes faster
+or slower than display refresh. Direct rendering or compositor paths that do not report root-window damage may
+not trigger capture. Common 32-bit X11 images use a fast conversion path; other formats use per-pixel conversion.
+The X11 server and client must be able to share the segment. The temporary Xlib error handler used to check
+attachment is process-global.
 
 The portal uses CreateSession, SelectSources, Start and OpenPipeWireRemote. Request signals are subscribed before
 the method call; cancellation, timeout, D-Bus failure and session closure are errors. The session owns the remote
@@ -53,7 +58,12 @@ driver and kernel and need live testing on each supported configuration.
 ## Verification
 
 The unit suite covers timed pipeline acquisition, frame/lease ownership, CPU upload against the CPU reference,
-and dma-buf processing where supported. The portal test runs against a mock on a private D-Bus session and covers
+and dma-buf processing where supported. When Xvfb is available at configuration time, an isolated X11 test checks
+initial capture, idle timeouts, rapid and delayed damage, 24-bit and 16-bit pixel conversion, and missing XDamage.
+The portal test runs against a mock on a private D-Bus session and covers
 early responses, cursor capability selection, stream serials, close, and cancellation. Build each source in
 isolation with `CAPTURER_ENABLE_X11=OFF` or `CAPTURER_ENABLE_PORTAL=OFF`. For release validation, exercise live
 X11 and Wayland desktops, both CPU and Vulkan modes, resize/disconnect, and multiple GPU/compositor combinations.
+With Xvfb installed and the test target built, run
+`sh tests/run_x11_capture_tests.sh "$(command -v Xvfb)" build/capturer_x11_tests --benchmark` for a synthetic
+2560x1440 XShm capture-rate measurement. This excludes real-compositor readback and downstream processing.

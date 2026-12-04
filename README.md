@@ -61,8 +61,11 @@ ctest --test-dir build --output-on-failure
 
 ```
 
-X11 capture requires Xlib, Xext and a local X server with MIT-SHM; failure is reported rather than falling back to
-XGetImage. Portal capture requires GIO, PipeWire and a working desktop portal ScreenCast backend. Vulkan, libdrm,
+X11 capture requires Xlib, Xext, X11-XCB and XCB Damage development files, and a local X server with MIT-SHM
+and XDamage; failure is reported rather than falling back to polling or XGetImage. The first frame is captured
+immediately; later frames are captured when the root window is damaged, with no fixed frame-rate cap.
+The sample waits for two frames, so it can time out if the X11 desktop does not change.
+Portal capture requires GIO, PipeWire and a working desktop portal ScreenCast backend. Vulkan, libdrm,
 GBM and `glslangValidator` are needed for GPU processing. Configure `-DCAPTURER_ENABLE_X11=OFF` or
 `-DCAPTURER_ENABLE_PORTAL=OFF` to disable either capture backend. CMake reports the backends it found.
 
@@ -94,6 +97,9 @@ when Vulkan cannot process them; it does not convert an unsupported dma-buf to C
 produce an error. X11 captures the root window without a cursor, while the portal captures the selected
 monitor and uses an advertised cursor mode. X11 root capture through XWayland does not capture the full
 Wayland desktop; use the portal in a Wayland session.
+
+XDamage notifications indicate drawing, not display refresh or vertical sync. Actual frame rate depends on
+the X server, compositor, screen size and processing speed; an unchanged screen produces no new frames.
 
 SDL is used only to display the backend-neutral tile result, leaving capture, processing, and the
 display separate. This is a regular opaque window, not a desktop overlay. Transparent, click-through

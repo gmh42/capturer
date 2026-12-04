@@ -67,9 +67,10 @@ int main() {
         capturer::capture::CapturePipeline pipeline(
             std::make_unique<capturer::sample::X11DesktopCaptureSource>(), std::move(processors));
         const auto first = pipeline.process_frame();
-        const auto second = pipeline.process_frame();
         CHECK(first.frame->is_cpu() && first.frame->width() > 0 && first.frame->height() > 0);
-        CHECK(second.backend == capturer::image_processing::ProcessorBackend::Cpu && !second.result->skipped());
+        CHECK(first.backend == capturer::image_processing::ProcessorBackend::Cpu && !first.result->skipped());
+        const auto second = pipeline.try_process_frame(std::chrono::milliseconds(100));
+        if (second) CHECK(second->backend == capturer::image_processing::ProcessorBackend::Cpu && !second->result->skipped());
     }
 #endif
 }
