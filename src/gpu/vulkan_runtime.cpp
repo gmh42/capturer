@@ -162,7 +162,7 @@ bool VulkanRuntime::create_device() {
     std::vector<VkQueueFamilyProperties> queue_families(queue_family_count);
     vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &queue_family_count, queue_families.data());
 
-    // Compute work needs a compute-capable family; fall back to any transfer family for upload-only use.
+    // The runtime's tile processor requires a compute-capable queue.
     bool found_queue_family = false;
     for (std::uint32_t i = 0; i < queue_family_count && !found_queue_family; ++i) {
         if (queue_families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
@@ -170,12 +170,7 @@ bool VulkanRuntime::create_device() {
             found_queue_family = true;
         }
     }
-    for (std::uint32_t i = 0; i < queue_family_count && !found_queue_family; ++i) {
-        if (queue_families[i].queueFlags & VK_QUEUE_TRANSFER_BIT) {
-            queue_family_index_ = i;
-            found_queue_family = true;
-        }
-    }
+    if (!found_queue_family) return fail("no compute-capable Vulkan queue");
 
     std::vector<const char*> enabled_extensions;
     const std::vector<std::string> available = device_extensions(physical_device_);

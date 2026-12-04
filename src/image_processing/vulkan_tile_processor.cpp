@@ -1,11 +1,10 @@
 #include "capturer/image_processing/vulkan_tile_processor.hpp"
 
-#include <fcntl.h>
-#include <linux/dma-buf.h>
-#include <sys/ioctl.h>
-#include <unistd.h>
+#include <poll.h>
 
+#include <cerrno>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -53,7 +52,6 @@ public:
         if (buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, buffer, nullptr);
         if (memory != VK_NULL_HANDLE) vkFreeMemory(device, memory, nullptr);
         if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
-        if (semaphore != VK_NULL_HANDLE) vkDestroySemaphore(device, semaphore, nullptr);
         if (desc_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, desc_pool, nullptr);
         if (cmd_pool != VK_NULL_HANDLE) vkDestroyCommandPool(device, cmd_pool, nullptr);
     }
@@ -86,7 +84,6 @@ public:
     std::shared_ptr<gpu::GpuImage> current_image;
     std::shared_ptr<gpu::GpuImage> previous_image;
     VkFence fence = VK_NULL_HANDLE;
-    VkSemaphore semaphore = VK_NULL_HANDLE;
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -99,18 +96,127 @@ public:
     TileDiff diff{};
 };
 
-// Returns a sync_file fd for the dma-buf's pending writers, or -1 to rely on implicit synchronization.
-int acquire_fence(const frame::GpuHandle& handle) {
-    if (handle.acquire_fence_fd >= 0) {
-        return fcntl(handle.acquire_fence_fd, F_DUPFD_CLOEXEC, 3);
+void wait_for_producer(const frame::IFrameInfo& frame) {
+    if (frame.memory_kind() != frame::MemoryKind::DmaBuf) return;
+    const auto& handle = *frame.gpu_handle();
+    pollfd descriptor{handle.acquire_fence_fd >= 0 ? handle.acquire_fence_fd : handle.fds[0], POLLIN, 0};
+    int result;
+    do {
+        result = poll(&descriptor, 1, 10000);
+    } while (result < 0 && errno == EINTR);
+    if (result <= 0 || !(descriptor.revents & POLLIN) || (descriptor.revents & (POLLERR | POLLNVAL))) {
+        throw std::runtime_error("VulkanTileDifferenceProcessor: dma-buf producer fence wait failed or timed out");
     }
-    dma_buf_export_sync_file request{};
-    request.flags = DMA_BUF_SYNC_READ;
-    request.fd = -1;
-    if (ioctl(handle.fds[0], DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &request) == 0) {
-        return request.fd;
+}
+
+struct UploadResources {
+    std::shared_ptr<gpu::VulkanRuntime> runtime;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool submitted = false;
+
+    ~UploadResources() {
+        const VkDevice device = runtime->device();
+        if (submitted) vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (pool) vkDestroyCommandPool(device, pool, nullptr);
+        if (fence) vkDestroyFence(device, fence, nullptr);
+        if (buffer) vkDestroyBuffer(device, buffer, nullptr);
+        if (memory) vkFreeMemory(device, memory, nullptr);
     }
-    return -1;
+};
+
+std::shared_ptr<gpu::GpuImage> upload_cpu_image(
+    const std::shared_ptr<gpu::VulkanRuntime>& runtime, const frame::IFrameInfo& frame) {
+    const VkDevice device = runtime->device();
+    const std::size_t row_bytes = frame.width() * 4;
+    const std::size_t size = row_bytes * frame.height();
+    auto image = runtime->create_image(static_cast<std::uint32_t>(frame.width()),
+                                       static_cast<std::uint32_t>(frame.height()),
+                                       gpu::VulkanRuntime::to_vk_format(frame.format()),
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    if (!image) throw std::runtime_error("VulkanTileDifferenceProcessor: " + runtime->last_error());
+
+    UploadResources upload{runtime};
+    VkBufferCreateInfo buffer_info{};
+    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buffer_info.size = size;
+    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    check(vkCreateBuffer(device, &buffer_info, nullptr, &upload.buffer), "creating upload buffer");
+    VkMemoryRequirements requirements{};
+    vkGetBufferMemoryRequirements(device, upload.buffer, &requirements);
+    std::uint32_t memory_type = 0;
+    if (!runtime->find_memory_type(requirements.memoryTypeBits,
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                   memory_type)) {
+        throw std::runtime_error("VulkanTileDifferenceProcessor: no coherent upload memory");
+    }
+    VkMemoryAllocateInfo allocation{};
+    allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocation.allocationSize = requirements.size;
+    allocation.memoryTypeIndex = memory_type;
+    check(vkAllocateMemory(device, &allocation, nullptr, &upload.memory), "allocating upload memory");
+    check(vkBindBufferMemory(device, upload.buffer, upload.memory, 0), "binding upload memory");
+    void* mapped = nullptr;
+    check(vkMapMemory(device, upload.memory, 0, size, 0, &mapped), "mapping upload memory");
+    auto* destination = static_cast<std::uint8_t*>(mapped);
+    const auto* pixels = frame.cpu_data() + frame.plane(0).offset;
+    for (std::size_t y = 0; y < frame.height(); ++y) {
+        std::memcpy(destination + y * row_bytes, pixels + y * frame.stride(), row_bytes);
+    }
+    vkUnmapMemory(device, upload.memory);
+
+    VkCommandPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_info.queueFamilyIndex = runtime->queue_family_index();
+    check(vkCreateCommandPool(device, &pool_info, nullptr, &upload.pool), "creating upload command pool");
+    VkCommandBufferAllocateInfo command_info{};
+    command_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    command_info.commandPool = upload.pool;
+    command_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    command_info.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    check(vkAllocateCommandBuffers(device, &command_info, &cmd), "allocating upload command buffer");
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(vkBeginCommandBuffer(cmd, &begin), "beginning upload command buffer");
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.image = image->image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         0, nullptr, 0, nullptr, 1, &barrier);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {static_cast<std::uint32_t>(frame.width()), static_cast<std::uint32_t>(frame.height()), 1};
+    vkCmdCopyBufferToImage(cmd, upload.buffer, image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                         0, nullptr, 0, nullptr, 1, &barrier);
+    check(vkEndCommandBuffer(cmd), "ending upload command buffer");
+    VkFenceCreateInfo fence_info{};
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    check(vkCreateFence(device, &fence_info, nullptr, &upload.fence), "creating upload fence");
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    check(runtime->submit(submit, upload.fence), "submitting upload");
+    upload.submitted = true;
+    check(vkWaitForFences(device, 1, &upload.fence, VK_TRUE, UINT64_MAX), "waiting for upload");
+    upload.submitted = false;
+    return image;
 }
 
 }  // namespace
@@ -149,9 +255,23 @@ bool VulkanTileDifferenceProcessor::can_process(const frame::IFrameInfo& frame) 
     (void)frame;
     return false;
 #else
-    if (!IImageProcessor::can_process(frame) || !runtime_->initialize() || !runtime_->supports_dma_buf_import()) {
+    if (!IImageProcessor::can_process(frame) || !runtime_->initialize()) {
         return false;
     }
+    if (frame.memory_kind() == frame::MemoryKind::Cpu) {
+        if (!frame.cpu_data() || frame.plane_count() != 1 || frame.width() == 0 || frame.height() == 0 ||
+            frame.width() > std::numeric_limits<std::uint32_t>::max() ||
+            frame.height() > std::numeric_limits<std::uint32_t>::max() ||
+            frame.width() > std::numeric_limits<std::size_t>::max() / 4 ||
+            frame.stride() < frame.width() * 4 ||
+            frame.height() > std::numeric_limits<std::size_t>::max() / (frame.width() * 4) ||
+            frame.height() - 1 > (std::numeric_limits<std::size_t>::max() - frame.width() * 4) / frame.stride() ||
+            frame.plane(0).size < (frame.height() - 1) * frame.stride() + frame.width() * 4) return false;
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(runtime_->physical_device(), gpu::VulkanRuntime::to_vk_format(frame.format()), &properties);
+        return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+    }
+    if (!runtime_->supports_dma_buf_import()) return false;
     const frame::GpuHandle* handle = frame.gpu_handle();
     if (!handle || handle->fds.size() != 1 || handle->fds[0] < 0 || frame.plane_count() != 1 ||
         !handle->has_drm_modifier || handle->drm_modifier == DRM_FORMAT_MOD_INVALID ||
@@ -172,8 +292,8 @@ std::unique_ptr<IProcessResult> VulkanTileDifferenceProcessor::process(const fra
         throw std::invalid_argument("VulkanTileDifferenceProcessor cannot process this frame");
     }
     const frame::IFrameInfo& current = *current_frame;
+    wait_for_producer(current);
     const VkDevice device = runtime_->device();
-    const frame::GpuHandle& handle = *current.gpu_handle();
 
     if (!pipeline_) {
         auto pipeline = std::make_shared<Pipeline>();
@@ -218,7 +338,12 @@ std::unique_ptr<IProcessResult> VulkanTileDifferenceProcessor::process(const fra
         pipeline_ = std::move(pipeline);
     }
 
-    auto source = runtime_->import_dma_buf_image(current, VK_IMAGE_USAGE_SAMPLED_BIT);
+    auto image_for = [&](const frame::IFrameInfo& input) {
+        return input.memory_kind() == frame::MemoryKind::Cpu
+            ? upload_cpu_image(runtime_, input)
+            : runtime_->import_dma_buf_image(input, VK_IMAGE_USAGE_SAMPLED_BIT);
+    };
+    auto source = image_for(current);
     if (!source) {
         throw std::runtime_error("VulkanTileDifferenceProcessor: " + runtime_->last_error());
     }
@@ -230,10 +355,11 @@ std::unique_ptr<IProcessResult> VulkanTileDifferenceProcessor::process(const fra
     bool has_previous = false;
     if (previous && previous->width() == width && previous->height() == height && previous->format() == current.format() &&
         can_process(*previous)) {
+        if (previous != current_frame) wait_for_producer(*previous);
         if (last_image_ && last_frame_.lock() == previous) {
             previous_image = last_image_;
         } else {
-            previous_image = runtime_->import_dma_buf_image(*previous, VK_IMAGE_USAGE_SAMPLED_BIT);
+            previous_image = image_for(*previous);
         }
         has_previous = previous_image != nullptr;
     }
@@ -332,8 +458,9 @@ std::unique_ptr<IProcessResult> VulkanTileDifferenceProcessor::process(const fra
     // Acquire each dma-buf from the external owner. Drivers preserve the producer's contents despite UNDEFINED.
     VkImageMemoryBarrier barriers[2]{};
     std::uint32_t barrier_count = 0;
-    std::vector<const gpu::GpuImage*> acquired{source.get()};
-    if (previous_image != source) {
+    std::vector<const gpu::GpuImage*> acquired;
+    if (current.memory_kind() == frame::MemoryKind::DmaBuf) acquired.push_back(source.get());
+    if (previous_image != source && previous->memory_kind() == frame::MemoryKind::DmaBuf) {
         acquired.push_back(previous_image.get());
     }
     for (const gpu::GpuImage* image : acquired) {
@@ -348,12 +475,15 @@ std::unique_ptr<IProcessResult> VulkanTileDifferenceProcessor::process(const fra
         barrier.image = image->image;
         barrier.subresourceRange = color_range;
     }
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 0, nullptr, 0, nullptr, barrier_count, barriers);
+    if (barrier_count) {
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, barrier_count, barriers);
+    }
 
     const frame::PixelFormatInfo format_info = frame::describe(current.format());
     PushConstants push{static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), static_cast<std::uint32_t>(tile_size_),
-                       job->tiles_x, has_previous ? 1u : 0u, format_info.has_alpha ? 1u : 0u};
+                       job->tiles_x, has_previous ? 1u : 0u,
+                       (format_info.has_alpha || current.memory_kind() == frame::MemoryKind::Cpu) ? 1u : 0u};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_->pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_->layout, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd, pipeline_->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
@@ -374,22 +504,6 @@ std::unique_ptr<IProcessResult> VulkanTileDifferenceProcessor::process(const fra
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
-    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    if (runtime_->supports_sync_file_import()) {
-        const int fence_fd = acquire_fence(handle);
-        if (fence_fd >= 0) {
-            VkSemaphoreCreateInfo sem_info{};
-            sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-            if (vkCreateSemaphore(device, &sem_info, nullptr, &job->semaphore) == VK_SUCCESS &&
-                runtime_->import_sync_file(job->semaphore, fence_fd) == VK_SUCCESS) {
-                submit.waitSemaphoreCount = 1;
-                submit.pWaitSemaphores = &job->semaphore;
-                submit.pWaitDstStageMask = &wait_stage;
-            } else {
-                close(fence_fd);
-            }
-        }
-    }
     check(runtime_->submit(submit, job->fence), "vkQueueSubmit");
     job->submitted = true;
 

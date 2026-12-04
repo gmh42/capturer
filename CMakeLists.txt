@@ -7,19 +7,24 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(CTest)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
-
-find_package(X11 REQUIRED)
+pkg_check_modules(GIO QUIET IMPORTED_TARGET gio-2.0)
+find_package(X11 QUIET)
 
 find_package(Vulkan REQUIRED)
 find_library(PIPEWIRE_LIBRARY NAMES pipewire-0.3)
 find_path(PIPEWIRE_INCLUDE_DIR NAMES pipewire/pipewire.h PATH_SUFFIXES pipewire-0.3)
 find_path(SPA_INCLUDE_DIR NAMES spa/support/plugin.h PATH_SUFFIXES spa-0.2)
-if(PIPEWIRE_INCLUDE_DIR AND SPA_INCLUDE_DIR)
-    add_definitions(-DHAVE_PIPEWIRE=1)
-else()
-    add_definitions(-DHAVE_PIPEWIRE=0)
+option(CAPTURER_ENABLE_X11 "Build X11 MIT-SHM capture" ON)
+option(CAPTURER_ENABLE_PORTAL "Build portal/PipeWire capture" ON)
+set(HAVE_X11 0)
+if(CAPTURER_ENABLE_X11 AND X11_FOUND AND X11_Xext_FOUND)
+    set(HAVE_X11 1)
 endif()
+set(HAVE_PIPEWIRE 0)
+if(CAPTURER_ENABLE_PORTAL AND GIO_FOUND AND PIPEWIRE_LIBRARY AND PIPEWIRE_INCLUDE_DIR AND SPA_INCLUDE_DIR)
+    set(HAVE_PIPEWIRE 1)
+endif()
+message(STATUS "Capture backends: X11=${HAVE_X11}, portal/PipeWire=${HAVE_PIPEWIRE}")
 
 add_library(capturer_core STATIC
     src/capture/pipeline.cpp
@@ -43,6 +48,7 @@ if(SPA_INCLUDE_DIR)
 endif()
 
 target_compile_features(capturer_core PUBLIC cxx_std_20)
+target_compile_definitions(capturer_core PUBLIC HAVE_X11=${HAVE_X11} HAVE_PIPEWIRE=${HAVE_PIPEWIRE})
 
 find_program(GLSLANG_VALIDATOR NAMES glslangValidator)
 if(GLSLANG_VALIDATOR)
@@ -63,9 +69,6 @@ else()
 endif()
 target_link_libraries(capturer_core PUBLIC Vulkan::Vulkan)
 target_link_libraries(capturer_core PUBLIC drm gbm)
-if(PIPEWIRE_LIBRARY)
-    target_link_libraries(capturer_core PUBLIC ${PIPEWIRE_LIBRARY})
-endif()
 
 add_executable(capturer_tests
     tests/test_tile_difference.cpp
@@ -97,39 +100,44 @@ add_executable(capturer_pipeline_tests
 
 target_link_libraries(capturer_pipeline_tests PRIVATE capturer_core)
 
-add_executable(capturer_sample
-    src/capture/x11_desktop_capture.cpp
-    src/sample/desktop_capture_sample.cpp
+add_library(capturer_capture_sources STATIC
     src/sample/frame_adapter.cpp
-    src/sample/wayland_portal_capture.cpp
+    src/sample/capture_factory.cpp
 )
-
-if(PIPEWIRE_INCLUDE_DIR AND PIPEWIRE_LIBRARY)
-    target_sources(capturer_sample PRIVATE src/sample/pipewire_desktop_capture.cpp)
-    target_include_directories(capturer_sample PRIVATE ${PIPEWIRE_INCLUDE_DIR})
-    target_include_directories(capturer_sample PRIVATE /usr/include/libdrm)
-    if(SPA_INCLUDE_DIR)
-        target_include_directories(capturer_sample PRIVATE ${SPA_INCLUDE_DIR})
+target_link_libraries(capturer_capture_sources PUBLIC capturer_core)
+if(BUILD_TESTING)
+    add_executable(capturer_capture_source_tests tests/test_capture_source.cpp)
+    target_link_libraries(capturer_capture_source_tests PRIVATE capturer_capture_sources)
+    add_test(NAME capture_source_tests COMMAND capturer_capture_source_tests)
+endif()
+if(HAVE_X11)
+    target_sources(capturer_capture_sources PRIVATE src/capture/x11_desktop_capture.cpp)
+    target_link_libraries(capturer_capture_sources PRIVATE X11::X11 X11::Xext)
+endif()
+if(HAVE_PIPEWIRE)
+    target_sources(capturer_capture_sources PRIVATE src/sample/pipewire_desktop_capture.cpp src/sample/wayland_portal_capture.cpp)
+    target_link_libraries(capturer_capture_sources PRIVATE ${PIPEWIRE_LIBRARY} PkgConfig::GIO)
+    if(BUILD_TESTING)
+        find_program(DBUS_RUN_SESSION dbus-run-session)
+        if(DBUS_RUN_SESSION)
+            add_executable(capturer_portal_tests tests/test_portal.cpp)
+            target_link_libraries(capturer_portal_tests PRIVATE capturer_capture_sources PkgConfig::GIO)
+            add_test(NAME portal_tests COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:capturer_portal_tests>)
+            set_tests_properties(portal_tests PROPERTIES TIMEOUT 20)
+        endif()
     endif()
-    target_link_libraries(capturer_sample PRIVATE ${PIPEWIRE_LIBRARY})
 endif()
 
-target_link_libraries(capturer_sample PRIVATE capturer_core X11::X11 PkgConfig::GIO)
+add_executable(capturer_sample src/sample/desktop_capture_sample.cpp)
+target_link_libraries(capturer_sample PRIVATE capturer_capture_sources)
 
 pkg_check_modules(SDL2 QUIET IMPORTED_TARGET sdl2)
 if(SDL2_FOUND)
     add_executable(capturer_diff_viewer
-        src/capture/x11_desktop_capture.cpp
         src/sample/diff_viewer.cpp
         src/sample/diff_viewer_render.cpp
-        src/sample/frame_adapter.cpp
-        src/sample/wayland_portal_capture.cpp
     )
-    if(PIPEWIRE_INCLUDE_DIR AND PIPEWIRE_LIBRARY)
-        target_sources(capturer_diff_viewer PRIVATE src/sample/pipewire_desktop_capture.cpp)
-        target_link_libraries(capturer_diff_viewer PRIVATE ${PIPEWIRE_LIBRARY})
-    endif()
-    target_link_libraries(capturer_diff_viewer PRIVATE capturer_core X11::X11 PkgConfig::GIO PkgConfig::SDL2)
+    target_link_libraries(capturer_diff_viewer PRIVATE capturer_capture_sources PkgConfig::SDL2)
 
     if(BUILD_TESTING)
         add_executable(capturer_diff_viewer_tests
@@ -146,21 +154,8 @@ endif()
 
 add_executable(capturer_pipewire_benchmark
     src/sample/pipewire_capture_benchmark.cpp
-    src/sample/wayland_portal_capture.cpp
 )
-target_include_directories(capturer_pipewire_benchmark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-
-if(PIPEWIRE_INCLUDE_DIR AND PIPEWIRE_LIBRARY)
-    target_sources(capturer_pipewire_benchmark PRIVATE src/sample/pipewire_desktop_capture.cpp)
-    target_include_directories(capturer_pipewire_benchmark PRIVATE ${PIPEWIRE_INCLUDE_DIR})
-    target_include_directories(capturer_pipewire_benchmark PRIVATE /usr/include/libdrm)
-    if(SPA_INCLUDE_DIR)
-        target_include_directories(capturer_pipewire_benchmark PRIVATE ${SPA_INCLUDE_DIR})
-    endif()
-    target_link_libraries(capturer_pipewire_benchmark PRIVATE ${PIPEWIRE_LIBRARY})
-endif()
-
-target_link_libraries(capturer_pipewire_benchmark PRIVATE capturer_core PkgConfig::GIO)
+target_link_libraries(capturer_pipewire_benchmark PRIVATE capturer_capture_sources)
 
 if(BUILD_TESTING)
     add_test(NAME tile_difference_tests COMMAND capturer_tests)

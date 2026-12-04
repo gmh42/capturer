@@ -130,14 +130,14 @@ void test_null_processor() {
 void test_dispatcher() {
     ImageProcessorDispatcher dispatcher;
     auto runtime = std::make_shared<capturer::gpu::VulkanRuntime>();
-    dispatcher.add(std::make_unique<VulkanTileDifferenceProcessor>(runtime, 16));
     dispatcher.add(std::make_unique<CpuTileDifferenceProcessor>(16));
+    dispatcher.add(std::make_unique<VulkanTileDifferenceProcessor>(runtime, 16));
 
     auto cpu = make_rgba(32, 32);
     auto result = dispatcher.process(nullptr, ref(cpu));
     CHECK(dispatcher.selected_backend() == ProcessorBackend::Cpu && !dispatcher.fell_back() && !result->skipped());
 
-    // Vulkan cannot import dma-bufs yet and the CPU processor refuses GPU memory, so this falls through to skip.
+    // The fd is invalid and the CPU processor refuses GPU memory, so this falls through to skip.
     auto dma = make_dma_frame();
     result = dispatcher.process(nullptr, dma);
     CHECK(dispatcher.selected_backend() == ProcessorBackend::None && dispatcher.fell_back() && result->skipped());
@@ -151,8 +151,37 @@ void test_vulkan_processor_gated() {
     VulkanTileDifferenceProcessor processor(runtime, 16);
     auto dma = make_dma_frame();
     CHECK(!processor.can_process(*dma));
-    auto cpu = make_rgba(16, 16);
-    CHECK(!processor.can_process(cpu));
+}
+
+void test_vulkan_cpu_upload() {
+    auto runtime = std::make_shared<capturer::gpu::VulkanRuntime>();
+    VulkanTileDifferenceProcessor gpu(runtime, 16);
+    CpuTileDifferenceProcessor cpu(16);
+    for (auto format : {PixelFormat::RGBA8, PixelFormat::BGRA8, PixelFormat::RGBX8, PixelFormat::BGRX8}) {
+        constexpr std::size_t width = 21, height = 19, stride = 96, offset = 8;
+        std::vector<std::uint8_t> bytes(offset + stride * height, 0);
+        const std::vector<PlaneLayout> planes{{offset, stride, stride * height}};
+        auto first = std::make_shared<CpuFrame>(width, height, format, bytes, planes);
+        if (!gpu.can_process(*first)) {
+            std::cerr << "SKIP: Vulkan CPU frame upload unavailable\n";
+            return;
+        }
+        auto initial = gpu.process(nullptr, first);
+        for (const auto& tile : initial->tile_diff().tiles) CHECK(tile.changed);
+        bytes[offset + 18 * stride + 20 * 4 + 3] = 7;
+        bytes[offset + 95] = 23; // row padding is not a pixel
+        auto second = std::make_shared<CpuFrame>(width, height, format, bytes, planes);
+        auto expected = cpu.process(first, second);
+        auto actual = gpu.process(first, second);
+        const auto& want = expected->tile_diff();
+        const auto& got = actual->tile_diff();
+        CHECK(got.width == 2 && got.height == 2 && got.tiles.size() == want.tiles.size());
+        for (std::size_t i = 0; i < got.tiles.size(); ++i) CHECK(got.tiles[i].changed == want.tiles[i].changed);
+        CHECK(got.tiles[3].changed && !got.tiles[0].changed);
+
+        auto identical = gpu.process(second, second);
+        for (const auto& tile : identical->tile_diff().tiles) CHECK(!tile.changed);
+    }
 }
 
 }  // namespace
@@ -166,5 +195,6 @@ int main() {
     test_null_processor();
     test_dispatcher();
     test_vulkan_processor_gated();
+    test_vulkan_cpu_upload();
     return 0;
 }

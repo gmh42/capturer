@@ -35,7 +35,7 @@ public:
     virtual frame::MemoryKindMask supported_memory() const = 0;
     virtual bool supports_format(frame::PixelFormat format) const = 0;
 
-    // True when this processor can handle the frame as given, without any CPU/GPU copy.
+    // True when this processor can handle the frame as given; a processor may upload CPU data.
     virtual bool can_process(const frame::IFrameInfo& frame) const {
         return (supported_memory() & frame::mask_of(frame.memory_kind())) != 0 && supports_format(frame.format());
     }
@@ -76,7 +76,7 @@ private:
 };
 
 // Picks a processor per frame: the first registered processor whose can_process() accepts it, otherwise the
-// null processor. It never converts between memory kinds, so a mismatch is visible through selected_backend().
+// null processor. It does not itself convert between memory kinds, so a mismatch is visible through selected_backend().
 class ImageProcessorDispatcher {
 public:
     ImageProcessorDispatcher();

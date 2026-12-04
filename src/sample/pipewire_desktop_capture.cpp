@@ -13,6 +13,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <unordered_map>
+#include <limits>
+#include <gio/gio.h>
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -53,8 +56,7 @@ constexpr std::int32_t kMaximumDmaBufBuffers = 16;
 struct BufferReleaseQueue {
     std::mutex mutex;
     std::vector<struct pw_buffer*> pending;
-    // Bumped when the stream's buffers are removed; leases from older generations must not be requeued.
-    std::uint64_t generation = 0;
+    std::unordered_map<struct pw_buffer*, std::uint64_t> generations;
     bool closed = false;
 };
 
@@ -113,7 +115,9 @@ std::vector<DmaBufFormat> query_dma_buf_formats(capturer::gpu::VulkanRuntime& ru
 
 struct PipeWireDesktopCaptureSource::Impl {
     explicit Impl(PipeWireDesktopCaptureConfig config_in)
-        : config(std::move(config_in)) {
+        : config(std::move(config_in)) {}
+
+    void initialize() {
         pw_init(nullptr, nullptr);
         pipewire_initialized = true;
 
@@ -128,7 +132,9 @@ struct PipeWireDesktopCaptureSource::Impl {
         }
 
         if (config.pipewire_fd >= 0) {
-            core = pw_context_connect_fd(context, dup(config.pipewire_fd), nullptr, 0);
+            const int fd = dup(config.pipewire_fd);
+            if (fd < 0) throw std::runtime_error("failed to duplicate PipeWire remote fd");
+            core = pw_context_connect_fd(context, fd, nullptr, 0);
         } else {
             core = pw_context_connect(context, nullptr, 0);
         }
@@ -147,6 +153,10 @@ struct PipeWireDesktopCaptureSource::Impl {
             nullptr);
         if (!props) {
             throw std::runtime_error("failed to allocate PipeWire stream properties");
+        }
+        if (config.target_serial) {
+            const std::string serial = std::to_string(*config.target_serial);
+            pw_properties_set(props, PW_KEY_TARGET_OBJECT, serial.c_str());
         }
         stream = pw_stream_new(core, config.stream_name.c_str(), props);
         if (!stream) {
@@ -186,7 +196,7 @@ struct PipeWireDesktopCaptureSource::Impl {
         const int connect_result = pw_stream_connect(
             stream,
             PW_DIRECTION_INPUT,
-            config.target_node_id,
+            config.target_serial ? PW_ID_ANY : config.target_node_id,
             static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_DONT_RECONNECT | PW_STREAM_FLAG_MAP_BUFFERS),
             params.data(),
             static_cast<std::uint32_t>(params.size()));
@@ -299,13 +309,17 @@ struct PipeWireDesktopCaptureSource::Impl {
 
     std::optional<DesktopFrame> wait_for_frame(std::chrono::milliseconds timeout) {
         frame_ready = false;
-        stream_error.clear();
         captured_frame = {};
 
         struct pw_loop* event_loop = pw_main_loop_get_loop(loop);
         pw_loop_enter(event_loop);
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         while (!frame_ready) {
+            while (g_main_context_iteration(nullptr, FALSE)) {}
+            if (config.portal_connection && config.portal_connection->closed()) {
+                pw_loop_leave(event_loop);
+                throw std::runtime_error("screen-cast portal session closed");
+            }
             drain_released_buffers();
             if (!stream_error.empty()) {
                 pw_loop_leave(event_loop);
@@ -342,11 +356,11 @@ struct PipeWireDesktopCaptureSource::Impl {
         std::uint64_t generation;
         {
             std::lock_guard<std::mutex> lock(releases->mutex);
-            generation = releases->generation;
+            generation = releases->generations[buffer];
         }
         return std::shared_ptr<void>(buffer, [queue = releases, generation](void* released) {
             std::lock_guard<std::mutex> lock(queue->mutex);
-            if (!queue->closed && queue->generation == generation) {
+            if (!queue->closed && queue->generations[static_cast<struct pw_buffer*>(released)] == generation) {
                 queue->pending.push_back(static_cast<struct pw_buffer*>(released));
             }
         });
@@ -360,9 +374,8 @@ struct PipeWireDesktopCaptureSource::Impl {
         frame.storage = FrameStorage::CpuRgba8;
         frame.format = negotiated_format;
 
-        if (!buffer || !buffer->buffer || buffer->buffer->n_datas == 0) {
-            return frame;
-        }
+        if (!buffer || !buffer->buffer || buffer->buffer->n_datas != 1)
+            throw std::runtime_error("PipeWire buffer is not single-plane");
 
         struct spa_buffer* spa_buffer = buffer->buffer;
         if (const auto* header = static_cast<const struct spa_meta_header*>(
@@ -377,40 +390,60 @@ struct PipeWireDesktopCaptureSource::Impl {
             frame.stride = static_cast<std::size_t>(chunk->stride);
         }
 
-        const std::size_t fallback_size = frame.stride * frame.height;
-        const std::size_t valid_size = chunk && chunk->size > 0 ? chunk->size : fallback_size;
+        if (!chunk || chunk->stride < 0 || data.maxsize == 0 || chunk->size == 0 ||
+            (chunk->flags & (SPA_CHUNK_FLAG_CORRUPTED | SPA_CHUNK_FLAG_EMPTY)) ||
+            frame.format == capturer::frame::PixelFormat::Unknown ||
+            frame.width > std::numeric_limits<std::size_t>::max() / 4 ||
+            frame.stride < frame.width * 4 ||
+            frame.height > std::numeric_limits<std::size_t>::max() / frame.stride) {
+            throw std::runtime_error("invalid PipeWire video buffer layout");
+        }
+        const std::size_t valid_size = frame.stride * frame.height;
+        const std::size_t offset = chunk->offset % data.maxsize;
+        const std::size_t chunk_size = std::min<std::size_t>(chunk->size, data.maxsize);
 
         if (data.type == SPA_DATA_DmaBuf && data.fd >= 0) {
+            if (chunk->stride <= 0 || chunk_size > data.maxsize - offset)
+                throw std::runtime_error("invalid PipeWire dma-buf layout");
             frame.storage = FrameStorage::DmaBuf;
             frame.dma_buf_fd = dup(static_cast<int>(data.fd));
-            frame.dma_buf_offset = chunk ? chunk->offset : 0;
+            if (frame.dma_buf_fd < 0) throw std::runtime_error("failed to duplicate PipeWire dma-buf");
+            if (static_cast<std::uint64_t>(data.mapoffset) + offset > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::runtime_error("PipeWire dma-buf offset is too large");
+            }
+            frame.dma_buf_offset = static_cast<std::uint32_t>(data.mapoffset + offset);
             frame.has_drm_modifier = negotiated_has_modifier;
             frame.drm_modifier = negotiated_modifier;
             frame.buffer_lease = lease_buffer(buffer);
             return frame;
         }
 
+        if (valid_size > data.maxsize - offset || chunk_size < valid_size)
+            throw std::runtime_error("PipeWire video buffer is too small");
         // assign() copies straight into the vector without zero-filling it first.
         if (data.data != nullptr) {
             const auto* source = static_cast<const std::uint8_t*>(data.data);
-            frame.pixels.assign(source, source + std::min(valid_size, static_cast<std::size_t>(data.maxsize)));
+            frame.pixels.assign(source + offset, source + offset + valid_size);
         } else if (data.fd >= 0 && (data.type == SPA_DATA_MemFd || data.type == SPA_DATA_Invalid)) {
             const std::size_t map_size = data.maxsize > 0 ? static_cast<std::size_t>(data.maxsize) : valid_size;
             void* mapped = mmap(nullptr, map_size, PROT_READ, MAP_SHARED, static_cast<int>(data.fd), static_cast<off_t>(data.mapoffset));
             if (mapped != MAP_FAILED) {
                 const auto* source = static_cast<const std::uint8_t*>(mapped);
-                frame.pixels.assign(source, source + std::min(valid_size, map_size));
+                frame.pixels.assign(source + offset, source + offset + valid_size);
                 munmap(mapped, map_size);
             }
         }
-
+        if (frame.pixels.size() != valid_size) throw std::runtime_error("failed to map PipeWire video buffer");
         return frame;
     }
 
-    static void on_stream_state_changed(void* data, enum pw_stream_state, enum pw_stream_state state, const char* error) {
+    static void on_stream_state_changed(void* data, enum pw_stream_state previous, enum pw_stream_state state, const char* error) {
         auto* self = static_cast<Impl*>(data);
         if (state == PW_STREAM_STATE_ERROR) {
             self->stream_error = error ? error : "PipeWire stream error";
+        } else if (state == PW_STREAM_STATE_UNCONNECTED &&
+                   (previous == PW_STREAM_STATE_PAUSED || previous == PW_STREAM_STATE_STREAMING)) {
+            self->stream_error = "PipeWire stream disconnected";
         }
     }
 
@@ -426,20 +459,27 @@ struct PipeWireDesktopCaptureSource::Impl {
             return;
         }
 
-        self->captured_frame = self->decode_buffer(buffer);
-        self->frame_ready = true;
+        try {
+            self->captured_frame = self->decode_buffer(buffer);
+            self->frame_ready = true;
+        } catch (const std::exception& error) {
+            self->stream_error = error.what();
+            pw_stream_queue_buffer(self->stream, buffer);
+            return;
+        }
         // A dma-buf frame keeps the buffer until it is released; anything else was copied out and can go back now.
         if (!self->captured_frame.buffer_lease) {
             pw_stream_queue_buffer(self->stream, buffer);
         }
     }
 
-    static void on_stream_remove_buffer(void* data, struct pw_buffer*) {
+    static void on_stream_remove_buffer(void* data, struct pw_buffer* buffer) {
         auto* self = static_cast<Impl*>(data);
         // Outstanding leases refer to buffers that are going away; they must not be requeued.
         std::lock_guard<std::mutex> lock(self->releases->mutex);
-        ++self->releases->generation;
-        self->releases->pending.clear();
+        ++self->releases->generations[buffer];
+        auto& pending = self->releases->pending;
+        pending.erase(std::remove(pending.begin(), pending.end(), buffer), pending.end());
     }
 
     static void on_stream_param_changed(void* data, uint32_t id, const struct spa_pod* param) {
@@ -524,20 +564,14 @@ struct PipeWireDesktopCaptureSource::Impl {
 };
 
 PipeWireDesktopCaptureSource::PipeWireDesktopCaptureSource(PipeWireDesktopCaptureConfig config)
-    : impl_(std::make_unique<Impl>(std::move(config))) {}
+    : impl_(std::make_unique<Impl>(std::move(config))) {
+    impl_->initialize();
+}
 
 PipeWireDesktopCaptureSource::~PipeWireDesktopCaptureSource() = default;
 
 std::string PipeWireDesktopCaptureSource::name() const {
     return impl_->config.stream_name;
-}
-
-DesktopFrame PipeWireDesktopCaptureSource::capture() {
-    auto frame = impl_->wait_for_frame(std::chrono::seconds(10));
-    if (!frame) {
-        throw std::runtime_error("timed out waiting for PipeWire frame");
-    }
-    return std::move(*frame);
 }
 
 double PipeWireDesktopCaptureSource::negotiated_max_framerate() const {

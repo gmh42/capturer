@@ -22,11 +22,10 @@ using namespace capturer;
 constexpr std::size_t kTileSize = 16;
 
 enum class Backend { Auto, Cpu, Vulkan };
-enum class Source { Auto, X11, Wayland };
 
 struct Options {
     Backend backend = Backend::Auto;
-    Source source = Source::Auto;
+    sample::CaptureSource source = sample::CaptureSource::Auto;
 };
 
 Options parse_options(int argc, char** argv) {
@@ -34,67 +33,19 @@ Options parse_options(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help") {
-            std::cout << "Usage: capturer_diff_viewer [--backend=auto|cpu|vulkan] [--source=auto|x11|wayland]\n"
+            std::cout << "Usage: capturer_diff_viewer [--backend=auto|cpu|vulkan] [--source=auto|x11|portal]\n"
                          "Close the window or press Escape to exit.\n";
             std::exit(0);
         } else if (arg == "--backend=auto") options.backend = Backend::Auto;
         else if (arg == "--backend=cpu") options.backend = Backend::Cpu;
         else if (arg == "--backend=vulkan") options.backend = Backend::Vulkan;
-        else if (arg == "--source=auto") options.source = Source::Auto;
-        else if (arg == "--source=x11") options.source = Source::X11;
-        else if (arg == "--source=wayland") options.source = Source::Wayland;
+        else if (arg == "--source=auto") options.source = sample::CaptureSource::Auto;
+        else if (arg == "--source=x11") options.source = sample::CaptureSource::X11;
+        else if (arg == "--source=wayland" || arg == "--source=portal") options.source = sample::CaptureSource::Portal;
         else throw std::invalid_argument("unknown option: " + arg + " (use --help)");
     }
     return options;
 }
-
-class Capture {
-public:
-    Capture(const Options& options, gpu::VulkanRuntime& runtime) {
-        const bool wayland = options.source == Source::Wayland ||
-            (options.source == Source::Auto && std::getenv("WAYLAND_DISPLAY") != nullptr);
-        if (wayland) {
-#if HAVE_PIPEWIRE
-            auto config = sample::open_wayland_portal_capture();
-            if (options.backend != Backend::Cpu) {
-                // Offer the modifiers this GPU imports; NVIDIA only allocates with explicit tiled modifiers.
-                config.dma_buf_formats = sample::query_dma_buf_formats(runtime);
-            }
-            config.allow_dma_buf = !config.dma_buf_formats.empty();
-            pipewire_ = std::make_unique<sample::PipeWireDesktopCaptureSource>(std::move(config));
-#else
-            throw std::runtime_error("Wayland capture requires PipeWire support");
-#endif
-        } else {
-            if (options.backend == Backend::Vulkan) {
-                throw std::runtime_error("X11 capture produces CPU frames; Vulkan requires Wayland dma-buf capture");
-            }
-            x11_ = std::make_unique<sample::X11DesktopCaptureSource>();
-        }
-    }
-
-    std::optional<sample::DesktopFrame> next() {
-#if HAVE_PIPEWIRE
-        if (pipewire_) {
-            return pipewire_->try_capture(std::chrono::milliseconds(25));
-        }
-#endif
-        const auto now = std::chrono::steady_clock::now();
-        if (now < next_x11_frame_) {
-            SDL_Delay(10);
-            return std::nullopt;
-        }
-        next_x11_frame_ = now + std::chrono::milliseconds(100);
-        return x11_->capture();
-    }
-
-private:
-    std::unique_ptr<sample::X11DesktopCaptureSource> x11_;
-#if HAVE_PIPEWIRE
-    std::unique_ptr<sample::PipeWireDesktopCaptureSource> pipewire_;
-#endif
-    std::chrono::steady_clock::time_point next_x11_frame_{};
-};
 
 struct Sdl {
     Sdl() {
@@ -110,7 +61,7 @@ using Renderer = std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)>;
 
 void run(const Options& options) {
     auto runtime = std::make_shared<gpu::VulkanRuntime>();
-    Capture capture(options, *runtime);
+    auto source = sample::make_desktop_capture(options.source, options.backend == Backend::Cpu, *runtime);
     image_processing::ImageProcessorDispatcher processor;
     if (options.backend != Backend::Cpu) {
         processor.add(std::make_unique<image_processing::VulkanTileDifferenceProcessor>(runtime, kTileSize));
@@ -118,6 +69,7 @@ void run(const Options& options) {
     if (options.backend != Backend::Vulkan) {
         processor.add(std::make_unique<image_processing::CpuTileDifferenceProcessor>(kTileSize));
     }
+    capture::CapturePipeline pipeline(std::move(source), std::move(processor));
 
     Sdl sdl;
     Window window(SDL_CreateWindow("Tile differencer", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
@@ -126,7 +78,6 @@ void run(const Options& options) {
     Renderer renderer(SDL_CreateRenderer(window.get(), -1, SDL_RENDERER_SOFTWARE), SDL_DestroyRenderer);
     if (!renderer) throw std::runtime_error(std::string("creating renderer: ") + SDL_GetError());
 
-    frame::FramePtr previous;
     std::optional<image_processing::TileDiff> displayed;
     std::string last_processor;
     bool running = true;
@@ -141,18 +92,18 @@ void run(const Options& options) {
         }
         if (!running) break;
 
-        auto captured = capture.next();
+        auto captured = pipeline.try_process_frame(std::chrono::milliseconds(25));
         if (!captured) continue;
-        auto current = sample::to_frame_info(std::move(*captured));
-        auto result = processor.process(previous, current);
+        auto& current = captured->frame;
+        auto& result = captured->result;
         if (result->skipped()) {
             throw std::runtime_error("no requested processor accepts captured " +
                                      std::string(frame::to_string(current->memory_kind())) + " / " +
                                      frame::to_string(current->format()) +
-                                     " frames; try --backend=cpu or a compatible Wayland dma-buf source");
+                                     " frames; try --backend=cpu or a compatible portal source");
         }
-        if (last_processor != processor.selected_name()) {
-            last_processor = processor.selected_name();
+        if (last_processor != captured->processor_name) {
+            last_processor = captured->processor_name;
             std::cout << "processor: " << last_processor << " ("
                       << frame::to_string(current->memory_kind()) << ", "
                       << frame::to_string(current->format()) << ")" << std::endl;
@@ -168,7 +119,6 @@ void run(const Options& options) {
         }
         sample::render_tile_diff(renderer.get(), diff);
         displayed = diff;
-        previous = std::move(current);
     }
 }
 
