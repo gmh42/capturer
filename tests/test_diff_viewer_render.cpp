@@ -1,9 +1,11 @@
+#include "../src/sample/diff_viewer_fps.hpp"
 #include "../src/sample/diff_viewer_render.hpp"
 #include "capturer/frame/frame_info.hpp"
 #include "capturer/image_processing/image_processor.hpp"
 
 #include <SDL.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -22,6 +24,21 @@
 
 int main() {
     using namespace capturer;
+    using namespace std::chrono_literals;
+    const sample::ViewerFpsCounter::Clock::time_point start{};
+    sample::ViewerFpsCounter fps(start);
+    CHECK(!fps.update(start + 100ms, true));
+    CHECK(!fps.update(start + 500ms, true));
+    CHECK(!fps.update(start + 999ms, false));
+    auto rate = fps.update(start + 1s, true);
+    CHECK(rate && *rate == 3.0);
+    CHECK(!fps.update(start + 1500ms, false));
+    rate = fps.update(start + 2s, false);
+    CHECK(rate && *rate == 0.0);
+    CHECK(!fps.update(start + 2200ms, true));
+    rate = fps.update(start + 3500ms, true);
+    CHECK(rate && std::abs(*rate - 2.0 / 1.5) < 0.000001);
+
     using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_FreeSurface)>;
     using Renderer = std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)>;
     Surface surface(SDL_CreateRGBSurfaceWithFormat(0, 12, 8, 32, SDL_PIXELFORMAT_RGBA32), SDL_FreeSurface);

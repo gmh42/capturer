@@ -2,16 +2,19 @@
 #include "capturer/image_processing/image_processor.hpp"
 #include "capturer/image_processing/vulkan_tile_processor.hpp"
 #include "capturer/sample/desktop_capture.hpp"
+#include "diff_viewer_fps.hpp"
 #include "diff_viewer_render.hpp"
 
 #include <SDL.h>
 
 #include <chrono>
 #include <cstdlib>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -72,7 +75,8 @@ void run(const Options& options) {
     capture::CapturePipeline pipeline(std::move(source), std::move(processor));
 
     Sdl sdl;
-    Window window(SDL_CreateWindow("Tile differencer", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+    std::string window_title = "Tile differencer - 0.0 FPS";
+    Window window(SDL_CreateWindow(window_title.c_str(), SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
                                    320, 200, SDL_WINDOW_SHOWN), SDL_DestroyWindow);
     if (!window) throw std::runtime_error(std::string("creating window: ") + SDL_GetError());
     Renderer renderer(SDL_CreateRenderer(window.get(), -1, SDL_RENDERER_SOFTWARE), SDL_DestroyRenderer);
@@ -80,6 +84,7 @@ void run(const Options& options) {
 
     std::optional<image_processing::TileDiff> displayed;
     std::string last_processor;
+    sample::ViewerFpsCounter fps(sample::ViewerFpsCounter::Clock::now());
     bool running = true;
     while (running) {
         SDL_Event event;
@@ -93,32 +98,42 @@ void run(const Options& options) {
         if (!running) break;
 
         auto captured = pipeline.try_process_frame(std::chrono::milliseconds(25));
-        if (!captured) continue;
-        auto& current = captured->frame;
-        auto& result = captured->result;
-        if (result->skipped()) {
-            throw std::runtime_error("no requested processor accepts captured " +
-                                     std::string(frame::to_string(current->memory_kind())) + " / " +
-                                     frame::to_string(current->format()) +
-                                     " frames; try --backend=cpu or a compatible portal source");
+        if (captured) {
+            auto& current = captured->frame;
+            auto& result = captured->result;
+            if (result->skipped()) {
+                throw std::runtime_error("no requested processor accepts captured " +
+                                         std::string(frame::to_string(current->memory_kind())) + " / " +
+                                         frame::to_string(current->format()) +
+                                         " frames; try --backend=cpu or a compatible portal source");
+            }
+            if (last_processor != captured->processor_name) {
+                last_processor = captured->processor_name;
+                std::cout << "processor: " << last_processor << " ("
+                          << frame::to_string(current->memory_kind()) << ", "
+                          << frame::to_string(current->format()) << ")" << std::endl;
+            }
+            const auto& diff = result->tile_diff();
+            const auto max_dimension = static_cast<std::size_t>(std::numeric_limits<int>::max() / sample::kTileMarkerSize);
+            if (diff.width == 0 || diff.height == 0 || diff.width > max_dimension || diff.height > max_dimension) {
+                throw std::runtime_error("tile grid dimensions cannot be displayed");
+            }
+            if (!displayed || displayed->width != diff.width || displayed->height != diff.height) {
+                SDL_SetWindowSize(window.get(), static_cast<int>(diff.width * sample::kTileMarkerSize),
+                                  static_cast<int>(diff.height * sample::kTileMarkerSize));
+            }
+            sample::render_tile_diff(renderer.get(), diff);
+            displayed = diff;
         }
-        if (last_processor != captured->processor_name) {
-            last_processor = captured->processor_name;
-            std::cout << "processor: " << last_processor << " ("
-                      << frame::to_string(current->memory_kind()) << ", "
-                      << frame::to_string(current->format()) << ")" << std::endl;
+        if (const auto rate = fps.update(sample::ViewerFpsCounter::Clock::now(), captured.has_value())) {
+            std::ostringstream title;
+            title << "Tile differencer - " << std::fixed << std::setprecision(1) << *rate << " FPS";
+            auto updated_title = title.str();
+            if (updated_title != window_title) {
+                window_title = std::move(updated_title);
+                SDL_SetWindowTitle(window.get(), window_title.c_str());
+            }
         }
-        const auto& diff = result->tile_diff();
-        const auto max_dimension = static_cast<std::size_t>(std::numeric_limits<int>::max() / sample::kTileMarkerSize);
-        if (diff.width == 0 || diff.height == 0 || diff.width > max_dimension || diff.height > max_dimension) {
-            throw std::runtime_error("tile grid dimensions cannot be displayed");
-        }
-        if (!displayed || displayed->width != diff.width || displayed->height != diff.height) {
-            SDL_SetWindowSize(window.get(), static_cast<int>(diff.width * sample::kTileMarkerSize),
-                              static_cast<int>(diff.height * sample::kTileMarkerSize));
-        }
-        sample::render_tile_diff(renderer.get(), diff);
-        displayed = diff;
     }
 }
 

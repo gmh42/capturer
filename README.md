@@ -84,8 +84,10 @@ When SDL2 is available, CMake builds `capturer_diff_viewer`:
 ```
 
 The window shows one 4x4 red square for each changed 16x16 source tile, and black for unchanged
-tiles. The first frame is entirely red. Close the window or press Escape to exit. If the window
-itself is captured, its updates may also cause changes in the display.
+tiles. Its title shows the number of captured and processed frames per second, averaged over at least one
+second; it falls to zero when no frames arrive. The first frame is entirely red. Close the window or press
+Escape to exit. If the window itself is captured, its updates, including the FPS title, may cause further
+changes in the display.
 
 Automatic source selection uses `XDG_SESSION_TYPE` when set, then `WAYLAND_DISPLAY`: Wayland uses the
 screen-cast portal; X11 uses XShm. `--source=portal` requests the portal in either session
