@@ -17,7 +17,7 @@ acquisition directly rather than running the differencer.
 
 | Source | Acquisition | Frame memory | Selection / cursor |
 | --- | --- | --- | --- |
-| X11 | XDamage-driven XShmGetImage on the root window, copied and converted to RGBA | CPU | Entire root window; cursor not included |
+| X11 | XDamage-driven XCB MIT-SHM image capture of the root window, copied and converted to RGBA | CPU | Entire root window; cursor not included |
 | Portal | ScreenCast portal provides a restricted PipeWire remote and stream | Negotiated CPU or dma-buf | User selects one monitor; embedded cursor when advertised, otherwise hidden |
 
 X11 requires MIT-SHM and XDamage and reports errors when either is unavailable or shared memory cannot attach;
@@ -27,8 +27,8 @@ events, coalescing pending notifications and clearing damage before capture to r
 no frame. There is no fixed frame-rate cap; XDamage is not a vertical-sync signal and can report changes faster
 or slower than display refresh. Direct rendering or compositor paths that do not report root-window damage may
 not trigger capture. Common 32-bit X11 images use a fast conversion path; other formats use per-pixel conversion.
-The X11 server and client must be able to share the segment. The temporary Xlib error handler used to check
-attachment is process-global.
+The X11 server and client must be able to share the segment. Capture uses XCB checked requests and replies,
+so connection failures and attachment errors are reported as exceptions without a process-global Xlib handler.
 
 The portal uses CreateSession, SelectSources, Start and OpenPipeWireRemote. Request signals are subscribed before
 the method call; cancellation, timeout, D-Bus failure and session closure are errors. The session owns the remote
@@ -59,7 +59,8 @@ driver and kernel and need live testing on each supported configuration.
 
 The unit suite covers timed pipeline acquisition, frame/lease ownership, CPU upload against the CPU reference,
 and dma-buf processing where supported. When Xvfb is available at configuration time, an isolated X11 test checks
-initial capture, idle timeouts, rapid and delayed damage, 24-bit and 16-bit pixel conversion, and missing XDamage.
+initial capture, idle timeouts, rapid and delayed damage, 24-bit and 16-bit pixel conversion, missing extensions,
+and server disconnection both before capture and while waiting for damage.
 The portal test runs against a mock on a private D-Bus session and covers
 early responses, cursor capability selection, stream serials, close, and cancellation. Build each source in
 isolation with `CAPTURER_ENABLE_X11=OFF` or `CAPTURER_ENABLE_PORTAL=OFF`. For release validation, exercise live

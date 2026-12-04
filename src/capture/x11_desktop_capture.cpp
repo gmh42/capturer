@@ -5,7 +5,8 @@
 #include <chrono>
 #include <climits>
 #include <cstdlib>
-#include <mutex>
+#include <limits>
+#include <memory>
 #include <poll.h>
 #include <stdexcept>
 #include <string>
@@ -15,109 +16,134 @@
 #include <emmintrin.h>
 #endif
 
-#include <X11/Xlib.h>
-#include <X11/Xlib-xcb.h>
-#include <X11/Xutil.h>
-#include <X11/extensions/XShm.h>
-#include <xcb/damage.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
+#include <xcb/damage.h>
+#include <xcb/shm.h>
+#include <xcb/xcb_image.h>
 
 namespace capturer::sample {
 
 namespace {
 
-std::mutex x_error_mutex;
-bool shm_attach_error = false;
+template <typename T>
+using XcbReply = std::unique_ptr<T, decltype(&std::free)>;
 
-int on_shm_attach_error(Display*, XErrorEvent*) {
-    shm_attach_error = true;
-    return 0;
-}
-
-std::uint8_t scale_component(unsigned long value, unsigned long mask) {
-    if (mask == 0) {
-        return 0;
-    }
-
-    unsigned long shift = 0;
-    while (((mask >> shift) & 1UL) == 0UL) {
-        ++shift;
-    }
-
-    unsigned long width = 0;
-    while (((mask >> (shift + width)) & 1UL) != 0UL) {
-        ++width;
-    }
-
-    const unsigned long component = (value & mask) >> shift;
-    if (width >= 8) {
-        return static_cast<std::uint8_t>(component >> (width - 8));
-    }
-
-    const unsigned long max_value = (1UL << width) - 1UL;
-    if (max_value == 0) {
-        return 0;
-    }
-
-    return static_cast<std::uint8_t>((component * 255UL) / max_value);
+std::uint8_t scale_component(std::uint32_t value, std::uint32_t mask) {
+    if (mask == 0) return 0;
+    unsigned int shift = 0;
+    while (((mask >> shift) & 1U) == 0U) ++shift;
+    const std::uint64_t component_mask = static_cast<std::uint64_t>(mask) >> shift;
+    unsigned int width = 0;
+    while (((component_mask >> width) & 1U) != 0U) ++width;
+    const std::uint64_t component = (value & mask) >> shift;
+    if (width >= 8) return static_cast<std::uint8_t>(component >> (width - 8));
+    return static_cast<std::uint8_t>((component * 255U) / ((1U << width) - 1U));
 }
 
 }  // namespace
 
 struct X11DesktopCaptureSource::Impl {
-    Display* display = nullptr;
-    int screen = 0;
-    Window root = 0;
-    std::string display_name;
-    XImage* image = nullptr;
-    XShmSegmentInfo segment{};
-    bool attached = false;
+    std::unique_ptr<xcb_connection_t, decltype(&xcb_disconnect)> connection{nullptr, &xcb_disconnect};
     xcb_connection_t* xcb = nullptr;
+    xcb_window_t root = XCB_NONE;
+    xcb_visualid_t root_visual = XCB_NONE;
+    std::uint8_t depth = 0;
+    std::uint8_t bits_per_pixel = 0;
+    std::uint8_t scanline_pad = 0;
+    std::uint32_t red_mask = 0;
+    std::uint32_t green_mask = 0;
+    std::uint32_t blue_mask = 0;
+    std::string display_name;
+    xcb_image_t* image = nullptr;
+    int shmid = -1;
+    void* shmaddr = nullptr;
+    xcb_shm_seg_t shmseg = XCB_NONE;
+    bool attached = false;
     xcb_damage_damage_t damage = XCB_NONE;
     std::uint8_t damage_event = 0;
     bool first_frame = true;
 
-    explicit Impl(std::string name)
-        : display(XOpenDisplay(name.empty() ? nullptr : name.c_str())), display_name(std::move(name)) {
-        if (!display) {
-            throw std::runtime_error("failed to open X11 display");
+    void check_error(xcb_generic_error_t* error, const char* operation) const {
+        XcbReply<xcb_generic_error_t> owned_error(error, &std::free);
+        if (error) {
+            throw std::runtime_error(std::string(operation) + " (X error " +
+                                     std::to_string(error->error_code) + ")");
         }
-        screen = DefaultScreen(display);
-        root = RootWindow(display, screen);
-        segment.shmid = -1;
-        if (!XShmQueryExtension(display)) {
-            XCloseDisplay(display);
-            display = nullptr;
-            throw std::runtime_error("X11 server does not support MIT-SHM");
+        if (xcb_connection_has_error(xcb)) {
+            throw std::runtime_error(std::string(operation) + ": X11 connection lost");
         }
-        try {
-            xcb = XGetXCBConnection(display);
-            if (!xcb || xcb_connection_has_error(xcb)) throw std::runtime_error("failed to obtain XCB connection");
-            XSetEventQueueOwner(display, XCBOwnsEventQueue);
-            const xcb_query_extension_reply_t* extension = xcb_get_extension_data(xcb, &xcb_damage_id);
-            if (!extension || !extension->present) throw std::runtime_error("X11 server does not support XDamage");
-            damage_event = extension->first_event + XCB_DAMAGE_NOTIFY;
-            auto* version = xcb_damage_query_version_reply(xcb, xcb_damage_query_version(xcb, 1, 1), nullptr);
-            if (!version) throw std::runtime_error("failed to negotiate XDamage version");
-            std::free(version);
-            const auto id = xcb_generate_id(xcb);
-            auto* error = xcb_request_check(
-                xcb, xcb_damage_create_checked(xcb, id, static_cast<xcb_drawable_t>(root),
-                                               XCB_DAMAGE_REPORT_LEVEL_NON_EMPTY));
-            if (error) {
-                const int code = error->error_code;
-                std::free(error);
-                throw std::runtime_error("failed to create XDamage object (X error " + std::to_string(code) + ")");
+    }
+
+    void check_request(xcb_void_cookie_t cookie, const char* operation) const {
+        check_error(xcb_request_check(xcb, cookie), operation);
+    }
+
+    template <typename T>
+    XcbReply<T> check_reply(T* reply, xcb_generic_error_t* error, const char* operation) const {
+        XcbReply<T> owned_reply(reply, &std::free);
+        check_error(error, operation);
+        if (!reply) throw std::runtime_error(operation);
+        return owned_reply;
+    }
+
+    explicit Impl(std::string name) : display_name(std::move(name)) {
+        int screen_number = 0;
+        connection.reset(xcb_connect(display_name.empty() ? nullptr : display_name.c_str(), &screen_number));
+        xcb = connection.get();
+        if (!xcb || xcb_connection_has_error(xcb)) throw std::runtime_error("failed to open X11 display");
+        const xcb_setup_t* setup = xcb_get_setup(xcb);
+        auto screens = xcb_setup_roots_iterator(setup);
+        for (int i = 0; i < screen_number && screens.rem; ++i) xcb_screen_next(&screens);
+        if (!screens.rem) throw std::runtime_error("failed to find X11 screen");
+        const xcb_screen_t* screen = screens.data;
+        root = screen->root;
+        root_visual = screen->root_visual;
+        depth = screen->root_depth;
+
+        for (auto depths = xcb_screen_allowed_depths_iterator(screen); depths.rem; xcb_depth_next(&depths)) {
+            for (auto visuals = xcb_depth_visuals_iterator(depths.data); visuals.rem; xcb_visualtype_next(&visuals)) {
+                if (visuals.data->visual_id == root_visual) {
+                    red_mask = visuals.data->red_mask;
+                    green_mask = visuals.data->green_mask;
+                    blue_mask = visuals.data->blue_mask;
+                }
             }
-            damage = id;
-            XSelectInput(display, root, StructureNotifyMask);
-            XFlush(display);
-        } catch (const std::exception&) {
-            XCloseDisplay(display);
-            display = nullptr;
-            throw;
         }
+        if (!red_mask || !green_mask || !blue_mask) throw std::runtime_error("unsupported X11 root visual");
+        for (auto formats = xcb_setup_pixmap_formats_iterator(setup); formats.rem; xcb_format_next(&formats)) {
+            if (formats.data->depth == depth) {
+                bits_per_pixel = formats.data->bits_per_pixel;
+                scanline_pad = formats.data->scanline_pad;
+                break;
+            }
+        }
+        if ((bits_per_pixel != 8 && bits_per_pixel != 16 && bits_per_pixel != 24 && bits_per_pixel != 32) ||
+            (scanline_pad != 8 && scanline_pad != 16 && scanline_pad != 32)) {
+            throw std::runtime_error("unsupported X11 root image format");
+        }
+
+        const auto* shm_extension = xcb_get_extension_data(xcb, &xcb_shm_id);
+        check_error(nullptr, "failed to query MIT-SHM");
+        if (!shm_extension || !shm_extension->present) throw std::runtime_error("X11 server does not support MIT-SHM");
+        xcb_generic_error_t* error = nullptr;
+        auto* shm_version = xcb_shm_query_version_reply(xcb, xcb_shm_query_version(xcb), &error);
+        check_reply(shm_version, error, "failed to negotiate MIT-SHM version");
+
+        const auto* extension = xcb_get_extension_data(xcb, &xcb_damage_id);
+        check_error(nullptr, "failed to query XDamage");
+        if (!extension || !extension->present) throw std::runtime_error("X11 server does not support XDamage");
+        damage_event = extension->first_event + XCB_DAMAGE_NOTIFY;
+        error = nullptr;
+        auto* version = xcb_damage_query_version_reply(xcb, xcb_damage_query_version(xcb, 1, 1), &error);
+        check_reply(version, error, "failed to negotiate XDamage version");
+        const auto id = xcb_generate_id(xcb);
+        check_request(xcb_damage_create_checked(xcb, id, root, XCB_DAMAGE_REPORT_LEVEL_NON_EMPTY),
+                      "failed to create XDamage object");
+        damage = id;
+        const std::uint32_t events = XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+        check_request(xcb_change_window_attributes_checked(xcb, root, XCB_CW_EVENT_MASK, &events),
+                      "failed to select X11 root window events");
     }
 
     bool wait_for_damage(std::chrono::milliseconds timeout) {
@@ -155,76 +181,71 @@ struct X11DesktopCaptureSource::Impl {
     }
 
     void clear_damage() {
-        auto* error = xcb_request_check(xcb, xcb_damage_subtract_checked(xcb, damage, XCB_NONE, XCB_NONE));
-        if (error) {
-            const int code = error->error_code;
+        check_request(xcb_damage_subtract_checked(xcb, damage, XCB_NONE, XCB_NONE), "failed to clear XDamage");
+    }
+
+    void release_image(bool check) {
+        xcb_generic_error_t* error = nullptr;
+        if (attached && !xcb_connection_has_error(xcb)) {
+            error = xcb_request_check(xcb, xcb_shm_detach_checked(xcb, shmseg));
+        }
+        attached = false;
+        if (image) xcb_image_destroy(image);
+        image = nullptr;
+        const int detach_result = shmaddr ? shmdt(shmaddr) : 0;
+        shmaddr = nullptr;
+        const int remove_result = shmid >= 0 ? shmctl(shmid, IPC_RMID, nullptr) : 0;
+        shmid = -1;
+        if (check) {
+            check_error(error, "failed to detach X11 MIT-SHM segment");
+            if (detach_result != 0 || remove_result != 0) {
+                throw std::runtime_error("failed to release X11 MIT-SHM segment");
+            }
+        } else {
             std::free(error);
-            throw std::runtime_error("failed to clear XDamage (X error " + std::to_string(code) + ")");
         }
     }
 
-    void release_image() {
-        if (attached) {
-            XShmDetach(display, &segment);
-            XSync(display, False);
-            attached = false;
-        }
-        if (image) {
-            image->data = nullptr;
-            XDestroyImage(image);
-            image = nullptr;
-        }
-        if (segment.shmaddr && segment.shmaddr != reinterpret_cast<char*>(-1)) {
-            shmdt(segment.shmaddr);
-        }
-        segment.shmaddr = nullptr;
-        if (segment.shmid >= 0) shmctl(segment.shmid, IPC_RMID, nullptr);
-        segment.shmid = -1;
-    }
-
-    void ensure_image(int width, int height) {
+    void ensure_image(std::uint16_t width, std::uint16_t height) {
         if (image && image->width == width && image->height == height) return;
-        release_image();
-        image = XShmCreateImage(display, DefaultVisual(display, screen), DefaultDepth(display, screen),
-                                ZPixmap, nullptr, &segment, width, height);
-        if (!image) throw std::runtime_error("XShmCreateImage failed");
-        segment.shmid = shmget(IPC_PRIVATE, static_cast<std::size_t>(image->bytes_per_line) * height, IPC_CREAT | 0600);
-        if (segment.shmid < 0) {
-            release_image();
-            throw std::runtime_error("failed to allocate XShm segment");
+        release_image(true);
+        const std::uint64_t row_bits = static_cast<std::uint64_t>(width) * bits_per_pixel;
+        const std::uint64_t stride = ((row_bits + scanline_pad - 1) / scanline_pad) * (scanline_pad / 8);
+        const std::uint64_t size = stride * height;
+        if (!size || size > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::runtime_error("X11 root image is too large for MIT-SHM");
         }
-        segment.shmaddr = static_cast<char*>(shmat(segment.shmid, nullptr, 0));
-        if (segment.shmaddr == reinterpret_cast<char*>(-1)) {
-            release_image();
-            throw std::runtime_error("failed to map XShm segment");
+        try {
+            image = xcb_image_create_native(xcb, width, height, XCB_IMAGE_FORMAT_Z_PIXMAP, depth,
+                                            nullptr, std::numeric_limits<std::uint32_t>::max(), nullptr);
+            if (!image || image->bpp != bits_per_pixel || image->scanline_pad != scanline_pad ||
+                image->stride != stride || image->size != size) {
+                throw std::runtime_error("failed to create X11 native image layout");
+            }
+            shmid = shmget(IPC_PRIVATE, static_cast<std::size_t>(size), IPC_CREAT | 0600);
+            if (shmid < 0) throw std::runtime_error("failed to allocate X11 MIT-SHM segment");
+            shmaddr = shmat(shmid, nullptr, 0);
+            if (shmaddr == reinterpret_cast<void*>(-1)) {
+                shmaddr = nullptr;
+                throw std::runtime_error("failed to map X11 MIT-SHM segment");
+            }
+            image->data = static_cast<std::uint8_t*>(shmaddr);
+            shmseg = xcb_generate_id(xcb);
+            check_request(xcb_shm_attach_checked(xcb, shmseg, static_cast<std::uint32_t>(shmid), 0),
+                          "X11 server could not attach the MIT-SHM segment");
+            attached = true;
+            if (shmctl(shmid, IPC_RMID, nullptr) != 0) {
+                throw std::runtime_error("failed to mark X11 MIT-SHM segment for removal");
+            }
+            shmid = -1;
+        } catch (const std::exception&) {
+            release_image(false);
+            throw;
         }
-        image->data = segment.shmaddr;
-        segment.readOnly = False;
-        {
-            std::lock_guard<std::mutex> lock(x_error_mutex);
-            XSync(display, False);
-            shm_attach_error = false;
-            auto previous_handler = XSetErrorHandler(on_shm_attach_error);
-            const Status status = XShmAttach(display, &segment);
-            XSync(display, False);
-            XSetErrorHandler(previous_handler);
-            attached = status && !shm_attach_error;
-        }
-        if (!attached) {
-            release_image();
-            throw std::runtime_error("X11 server could not attach the MIT-SHM segment");
-        }
-        if (shmctl(segment.shmid, IPC_RMID, nullptr) != 0) {
-            release_image();
-            throw std::runtime_error("failed to mark XShm segment for removal");
-        }
-        segment.shmid = -1;
     }
 
     ~Impl() {
-        release_image();
-        if (damage) xcb_damage_destroy(xcb, damage);
-        if (display) XCloseDisplay(display);
+        release_image(false);
     }
 };
 
@@ -241,31 +262,39 @@ std::optional<DesktopFrame> X11DesktopCaptureSource::try_capture(std::chrono::mi
     auto* impl = impl_.get();
     if (!impl->first_frame && !impl->wait_for_damage(timeout)) return std::nullopt;
     impl->clear_damage();
-    XWindowAttributes attributes{};
-    if (!XGetWindowAttributes(impl->display, impl->root, &attributes) || attributes.width <= 0 || attributes.height <= 0) {
-        throw std::runtime_error("failed to query X11 root window geometry");
+    xcb_generic_error_t* error = nullptr;
+    auto* geometry_reply = xcb_get_geometry_reply(impl->xcb, xcb_get_geometry(impl->xcb, impl->root), &error);
+    auto geometry = impl->check_reply(geometry_reply, error, "failed to query X11 root window geometry");
+    if (!geometry->width || !geometry->height || geometry->depth != impl->depth) {
+        throw std::runtime_error("unsupported X11 root window geometry or depth");
     }
-    const int width = attributes.width;
-    const int height = attributes.height;
+    const auto width = geometry->width;
+    const auto height = geometry->height;
     impl->ensure_image(width, height);
-    XImage* image = impl->image;
-    if (!XShmGetImage(impl->display, impl->root, image, 0, 0, AllPlanes))
-        throw std::runtime_error("XShmGetImage failed while capturing the desktop");
+    xcb_image_t* image = impl->image;
+    error = nullptr;
+    const auto cookie = xcb_shm_get_image(impl->xcb, impl->root, 0, 0, width, height, ~0U,
+                                          XCB_IMAGE_FORMAT_Z_PIXMAP, impl->shmseg, 0);
+    auto* image_reply = xcb_shm_get_image_reply(impl->xcb, cookie, &error);
+    auto reply = impl->check_reply(image_reply, error, "failed to capture X11 desktop with MIT-SHM");
+    if (reply->depth != impl->depth || reply->visual != impl->root_visual || reply->size != image->size) {
+        throw std::runtime_error("X11 MIT-SHM returned an unexpected image layout");
+    }
     impl->first_frame = false;
 
     DesktopFrame frame{};
-    frame.width = static_cast<std::size_t>(width);
-    frame.height = static_cast<std::size_t>(height);
+    frame.width = width;
+    frame.height = height;
     frame.stride = frame.width * 4;
     frame.storage = FrameStorage::CpuRgba8;
     frame.format = capturer::frame::PixelFormat::RGBA8;
     frame.pixels.resize(frame.stride * frame.height);
 
-    const bool bgra = image->bits_per_pixel == 32 && image->byte_order == LSBFirst &&
-                      image->red_mask == 0x00ff0000 && image->green_mask == 0x0000ff00 &&
-                      image->blue_mask == 0x000000ff;
+    const bool bgra = image->bpp == 32 && image->byte_order == XCB_IMAGE_ORDER_LSB_FIRST &&
+                      impl->red_mask == 0x00ff0000 && impl->green_mask == 0x0000ff00 &&
+                      impl->blue_mask == 0x000000ff;
     for (std::size_t y = 0; y < frame.height; ++y) {
-        const auto* row = reinterpret_cast<const std::uint8_t*>(image->data) + y * image->bytes_per_line;
+        const auto* row = image->data + y * image->stride;
         std::size_t x = 0;
 #if defined(__SSE2__)
         if (bgra) {
@@ -290,15 +319,14 @@ std::optional<DesktopFrame> X11DesktopCaptureSource::try_capture(std::chrono::mi
                 frame.pixels[offset + 1] = row[x * 4 + 1];
                 frame.pixels[offset + 2] = row[x * 4 + 0];
             } else {
-                const unsigned long pixel = XGetPixel(image, static_cast<int>(x), static_cast<int>(y));
-                frame.pixels[offset + 0] = scale_component(pixel, image->red_mask);
-                frame.pixels[offset + 1] = scale_component(pixel, image->green_mask);
-                frame.pixels[offset + 2] = scale_component(pixel, image->blue_mask);
+                const auto pixel = xcb_image_get_pixel(image, static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y));
+                frame.pixels[offset + 0] = scale_component(pixel, impl->red_mask);
+                frame.pixels[offset + 1] = scale_component(pixel, impl->green_mask);
+                frame.pixels[offset + 2] = scale_component(pixel, impl->blue_mask);
             }
             frame.pixels[offset + 3] = 255;
         }
     }
-
     return frame;
 }
 

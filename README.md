@@ -61,7 +61,7 @@ ctest --test-dir build --output-on-failure
 
 ```
 
-X11 capture requires Xlib, Xext, X11-XCB and XCB Damage development files, and a local X server with MIT-SHM
+X11 capture requires XCB, XCB SHM, XCB Image and XCB Damage development files, and a local X server with MIT-SHM
 and XDamage; failure is reported rather than falling back to polling or XGetImage. The first frame is captured
 immediately; later frames are captured when the root window is damaged, with no fixed frame-rate cap.
 The sample waits for two frames, so it can time out if the X11 desktop does not change.

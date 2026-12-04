@@ -54,3 +54,12 @@ start_server 131x97 16
 stop_server
 start_server 131x97 24 -extension DAMAGE
 "$test_binary" --no-damage
+stop_server
+start_server 131x97 24 -extension MIT-SHM
+"$test_binary" --no-shm
+stop_server
+start_server 131x97 24
+CAPTURER_TEST_XSERVER_PID=$pid "$test_binary" --disconnect
+stop_server
+start_server 131x97 24
+CAPTURER_TEST_XSERVER_PID=$pid "$test_binary" --disconnect-wait
